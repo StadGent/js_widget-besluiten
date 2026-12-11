@@ -82,9 +82,12 @@ class BesluitenLijst extends HTMLElement {
   }
 
   async executeQuery(query) {
-    const endpoint = this.getAttribute('sparql-endpoint') + "?query=" + encodeURIComponent(query);
+    // POST: with several filters the query gets too long for a GET URL.
+    const endpoint = this.getAttribute('sparql-endpoint');
     const response = await fetch(endpoint,
         {
+          method: 'POST',
+          body: new URLSearchParams({query}),
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             'Accept': 'application/sparql-results+json'
@@ -121,16 +124,17 @@ class BesluitenLijst extends HTMLElement {
     const taxonomy = this.getAttribute('taxonomy') || 'http://stad.gent/id/concepts/decision_making_themes';
     const concepts = this.getAttribute('concepts');
     const wijken = this.getAttribute('wijken');
+    const besluittypes = this.getAttribute('besluittypes');
+    const titel = this.getAttribute('titel');
     let filterparams = "";
     if (statussen) {
       const statussenArray = statussen.split(",");
       // NOTE: adding query part here, status is not optional when filtering on status
-      filterparams +=  `?besluit prov:wasGeneratedBy/besluit:heeftStemming/besluit:gevolg ?status. \n`;
-      filterparams += "VALUES ?status { " + statussenArray.map(status => `"${status.trim()}"@nl`).join(" ") + " }";
+      filterparams +=  `?besluit prov:wasGeneratedBy/besluit:heeftStemming/besluit:gevolg ?status_. \n`;
+      filterparams += "VALUES ?status_ { " + statussenArray.map(status => `"${status.trim()}"@nl`).join(" ") + " }";
     } else {
       // TODO: adding query part here, status is ONLY optional when not filtering on status
-      filterparams +=  `OPTIONAL { ?besluit prov:wasGeneratedBy/besluit:heeftStemming/besluit:gevolg ?status }`;
-      filterparams += `BIND(COALESCE(?status, "Onbekend"@nl) AS ?status)`;
+      filterparams +=  `OPTIONAL { ?besluit prov:wasGeneratedBy/besluit:heeftStemming/besluit:gevolg ?status_ }`;
     }
     if (bestuurseenheden) {
       const bestuurseenhedenArray = bestuurseenheden.split(" ");
@@ -141,22 +145,42 @@ class BesluitenLijst extends HTMLElement {
       filterparams += "VALUES ?bestuursorgaanURI { " + bestuursorganenArray.map(bestuursorgaan => `<${bestuursorgaan.trim()}>`).join(" ") + " }";
     }
 
+    // Besluittype filter: space separated URI's from the BesluitType taxonomy,
+    // e.g. https://data.vlaanderen.be/id/concept/BesluitType/e44c535d-4339-4d15-bdbf-d4be6046de2c (Jaarrekening).
+    if (besluittypes) {
+      const besluittypesArray = besluittypes.split(" ").filter(type => type.trim());
+      filterparams += `?besluit a ?besluittype . \n`;
+      filterparams += "VALUES ?besluittype { " + besluittypesArray.map(type => `<${type.trim()}>`).join(" ") + " }";
+    }
+
+    // Title filter: comma separated alternatives; within one alternative every word must occur in the title.
+    // e.g. "meerjarenplan, jaarrekening stad ocmw". Case insensitive.
+    if (titel) {
+      const alternatives = titel.split(",")
+          .map(alternative => alternative.trim().toLowerCase().split(/\s+/).filter(word => word))
+          .filter(words => words.length)
+          .map(words => "(" + words.map(word => `CONTAINS(LCASE(STR(?title_)), "${this.escapeLiteral(word)}")`).join(" && ") + ")");
+      if (alternatives.length) {
+        filterparams += `FILTER(${alternatives.join(" || ")})`;
+      }
+    }
+
     // Date filter.
     const startdate = this.getAttribute('start');
     const enddate = this.getAttribute('eind');
     if (startdate && enddate) {
-      filterparams += `FILTER(?zitting_datum >= "${startdate}"^^xsd:date && ?zitting_datum <= "${enddate}"^^xsd:date)`;
+      filterparams += `FILTER(?datum_ >= "${startdate}"^^xsd:date && ?datum_ <= "${enddate}"^^xsd:date)`;
     } else if (startdate) {
-      filterparams += `FILTER(?zitting_datum >= "${startdate}"^^xsd:date)`;
+      filterparams += `FILTER(?datum_ >= "${startdate}"^^xsd:date)`;
     } else if (enddate) {
-      filterparams += `FILTER(?zitting_datum <= "${enddate}"^^xsd:date)`;
+      filterparams += `FILTER(?datum_ <= "${enddate}"^^xsd:date)`;
     }
 
     let queryBestuursorgaan = `
         prov:wasGeneratedBy/dct:subject ?agendapunt .
 
       ?zitting besluit:behandelt ?agendapunt ;
-        besluit:geplandeStart ?zitting_datum ;
+        besluit:geplandeStart ?datum_ ;
         besluit:isGehoudenDoor/mandaat:isTijdspecialisatieVan ?bestuursorgaanURI .`;
     let queryBestuurseenheid = `?bestuursorgaanURI besluit:bestuurt ?bestuureenheidURI.`;
     let queryThema = '';
@@ -170,9 +194,9 @@ class BesluitenLijst extends HTMLElement {
         ?label ext:isTaxonomy ?concept .
         VALUES ?thema { <${taxonomy}> }
         VALUES ?concept { ` + conceptsArray.map(concept => `<${concept.trim()}>`).join(" ") + ` }
-        FILTER (REGEX(STR(?url), "/agendapunten/[0-9]"))
-        FILTER (!CONTAINS(STR(?orgaan), "personeel"))
-        FILTER (!CONTAINS(STR(?orgaan), "gemeenteraad"))
+        FILTER (REGEX(STR(?url_), "/agendapunten/[0-9]"))
+        FILTER (!CONTAINS(STR(?orgaan_), "personeel"))
+        FILTER (!CONTAINS(STR(?orgaan_), "gemeenteraad"))
       `;
     }
 
@@ -199,22 +223,32 @@ class BesluitenLijst extends HTMLElement {
         ?behandelingVanAgendapunt dct:subject ?agendapunt .
         ?agendapunt ^besluit:behandelt ?zitting .
         ?zitting besluit:isGehoudenDoor ?bestuursorgaanURI ;
-          besluit:geplandeStart ?zitting_datum.
+          besluit:geplandeStart ?datum_.
       `;
     }
 
-    let orderbyClause = 'ORDER BY DESC(?zitting_datum)';
+    // One row per besluit: a besluit has several prov:wasDerivedFrom URL's (agendapunt, notulen,
+    // besluitenlijst), sometimes several labels or zittingen. Without grouping, pages overlap.
+    // ?besluit as tie breaker keeps the order stable between pages.
+    let groupbyClause = 'GROUP BY ?besluit';
+    let orderbyClause = 'ORDER BY DESC(?zitting_datum) ?besluit';
     let limitClause = `LIMIT ${this.amount}`;
     let offsetClause = `OFFSET ${this.offset}`;
 
     this.selectQuery = this.getQuery(
-        'DISTINCT ?besluit ?title ?agendapunt ?zitting_datum ?orgaan ?url ?status',
+        `?besluit
+        (SAMPLE(?title_) AS ?title)
+        (SAMPLE(?agendapunt) AS ?agendapunt)
+        (MAX(?datum_) AS ?zitting_datum)
+        (MIN(?orgaan_) AS ?orgaan)
+        (SUBSTR(MIN(CONCAT(IF(CONTAINS(STR(?url_), "/agendapunten/"), "0", "1"), STR(?url_))), 2) AS ?url)
+        (COALESCE(SAMPLE(?status_), "Onbekend") AS ?status)`,
         queryBestuursorgaan,
         queryThema,
         queryWijken,
         filterparams,
         queryOptional,
-        orderbyClause,
+        `${groupbyClause} ${orderbyClause}`,
         limitClause,
         offsetClause
     );
@@ -228,6 +262,11 @@ class BesluitenLijst extends HTMLElement {
     );
 
     return this.selectQuery;
+  }
+
+  // Escape a value for use inside a "..." SPARQL string literal.
+  escapeLiteral(value) {
+    return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
   }
 
   getQuery(fields, queryBestuursorgaan, queryThema, queryWijken, filterparams, optionalQuery, orderbyClause='', limitClause='', offsetClause='') {
@@ -246,8 +285,8 @@ class BesluitenLijst extends HTMLElement {
         ${fields}
       WHERE {
         ?besluit a besluit:Besluit ;
-          eli:title_short ?title ;
-          prov:wasDerivedFrom ?url ;
+          eli:title_short ?title_ ;
+          prov:wasDerivedFrom ?url_ ;
         ${queryBestuursorgaan}
 
         ?bestuursorgaanURI skos:prefLabel ?orgaanLabel .
@@ -255,7 +294,7 @@ class BesluitenLijst extends HTMLElement {
         ${queryWijken}
         ${optionalQuery}
         ${filterparams}
-        BIND(CONCAT(UCASE(SUBSTR(?orgaanLabel, 1, 1)), SUBSTR(?orgaanLabel, 2)) AS ?orgaan)
+        BIND(CONCAT(UCASE(SUBSTR(?orgaanLabel, 1, 1)), SUBSTR(?orgaanLabel, 2)) AS ?orgaan_)
       }
       ${orderbyClause}
       ${limitClause}
